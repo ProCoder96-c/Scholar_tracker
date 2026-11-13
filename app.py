@@ -370,7 +370,8 @@ def err_500(e):
 @app.before_request
 def enforce_https():
     """A8 — In production, redirect all plain HTTP to HTTPS."""
-    if _IS_PRODUCTION and not request.is_secure and request.url.startswith('http://'):
+    if (_IS_PRODUCTION and not request.is_secure and request.url.startswith('http://')
+            and request.headers.get('X-Forwarded-Proto', 'http').split(',')[0].strip() != 'https'):
         url = request.url.replace('http://', 'https://', 1)
         log.info("HTTPS_REDIRECT to=%s", url)
         return redirect(url, code=301)
@@ -733,7 +734,7 @@ def login():
         if not user.get('email_verified', 0):
             audit('login_blocked_unverified', user_id=user['id'])
             flash('Please verify your email. '
-                  '<a href="/resend-verification" class="alert-link">Resend link</a>.', 'warning')
+                  'To get a new link, go to /resend-verification.', 'warning')
             return render_template('login.html')
 
         clear_failed_logins(email)
@@ -1025,13 +1026,13 @@ def admin_assign_guide():
     gid = clean(request.form.get('guide_id',''),   20) or None
     if not sid:
         flash('Student is required.', 'danger'); return redirect(url_for('dashboard'))
-    if not qone(db.execute("SELECT id FROM users WHERE id=? AND role='Student'",
-                           (int(sid),)).fetchone()):
+    if not sid.isdigit() or not qone(db.execute("SELECT id FROM users WHERE id=? AND role='Student'",
+                                                (int(sid),)).fetchone()):
         audit('admin_assign_guide_invalid_student', user_id=session['user_id'],
               detail=f"bad_student_id={sid}")
         flash('Invalid student ID.', 'danger'); return redirect(url_for('dashboard'))
-    if gid and not qone(db.execute("SELECT id FROM users WHERE id=? AND role='Guide'",
-                                   (int(gid),)).fetchone()):
+    if gid and (not gid.isdigit() or not qone(db.execute("SELECT id FROM users WHERE id=? AND role='Guide'",
+                                                         (int(gid),)).fetchone())):
         audit('admin_assign_guide_invalid_guide', user_id=session['user_id'],
               detail=f"bad_guide_id={gid}")
         flash('Invalid guide ID.', 'danger'); return redirect(url_for('dashboard'))
@@ -1048,7 +1049,7 @@ def admin_assign_guide():
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def slugify(text):
-    return re.sub(r'[\s_-]+','-', re.sub(r'[^\w\s-]','', text.lower().strip()))[:60]
+    return re.sub(r'[\s_-]+','-', re.sub(r'[^\w\s-]','', text.lower().strip()))[:60] or 'project'
 
 def _safe_rel_path(rp):
     """
@@ -1079,7 +1080,8 @@ def save_zip_project(zip_file, storage_path):
                 rel = name[len(prefix)+1:] if prefix and name.startswith(prefix+'/') else name
                 if not rel or not allowed_file(rel.split('/')[-1]): continue
                 # A15 — reject path traversal inside zips
-                if '..' in rel.split('/'): continue
+                rel = rel.lstrip('/')    # absolute entry names must not escape storage_path
+                if not rel or '..' in rel.split('/'): continue
                 info = z.getinfo(name)
                 total_bytes += info.file_size
                 if total_bytes > MAX_EXTRACTED_BYTES:
@@ -1143,8 +1145,8 @@ def upload():
             flash('Title and teacher are required.', 'danger')
             return render_template('upload.html', guides=guides, my_guide_id=my_guide_id)
 
-        if not qone(db.execute("SELECT id FROM users WHERE id=? AND role='Guide'",
-                               (int(gid),)).fetchone()):
+        if not gid.isdigit() or not qone(db.execute("SELECT id FROM users WHERE id=? AND role='Guide'",
+                                                    (int(gid),)).fetchone()):
             audit('upload_invalid_guide', user_id=session['user_id'], detail=f"bad_guide_id={gid}")
             flash('Invalid teacher selected.', 'danger')
             return render_template('upload.html', guides=guides, my_guide_id=my_guide_id)
@@ -1267,7 +1269,7 @@ def view_file(sub_id, filepath):
     assert_submission_access(sub)
     abs_path = os.path.join(sub['storage_path'], filepath)
     if not os.path.isfile(abs_path): abort(404)
-    if not os.path.realpath(abs_path).startswith(os.path.realpath(sub['storage_path'])): abort(403)
+    if not os.path.realpath(abs_path).startswith(os.path.realpath(sub['storage_path']) + os.sep): abort(403)
     fname = os.path.basename(filepath)
     if is_text_file(fname):
         try:
@@ -1292,7 +1294,7 @@ def download_file(sub_id, filepath):
     assert_submission_access(sub)
     abs_path = os.path.join(sub['storage_path'], filepath)
     if not os.path.isfile(abs_path): abort(404)
-    if not os.path.realpath(abs_path).startswith(os.path.realpath(sub['storage_path'])): abort(403)
+    if not os.path.realpath(abs_path).startswith(os.path.realpath(sub['storage_path']) + os.sep): abort(403)
     return send_from_directory(os.path.dirname(abs_path), os.path.basename(abs_path),
                                as_attachment=True)
 
@@ -1374,12 +1376,17 @@ def manage_milestones():
             return redirect(url_for('manage_milestones'))
 
         if sid:
-            if not db.execute("SELECT id FROM users WHERE id=? AND guide_id=?",
-                              (int(sid), session['user_id'])).fetchone():
+            if not sid.isdigit() or not db.execute("SELECT id FROM users WHERE id=? AND guide_id=?",
+                                                   (int(sid), session['user_id'])).fetchone():
                 flash('Invalid student.', 'danger')
                 return redirect(url_for('manage_milestones'))
-        db.execute("INSERT INTO milestones(task_name,due_date,student_id) VALUES(?,?,?)",
-                   (tn, dd, int(sid) if sid else None))
+            targets = [int(sid)]
+        else:
+            # "All my students": milestones are per-student rows, so create one for each
+            targets = [s['id'] for s in my_st]
+        for target in targets:
+            db.execute("INSERT INTO milestones(task_name,due_date,student_id) VALUES(?,?,?)",
+                       (tn, dd, target))
         db.commit()
         flash('Milestone added!', 'success')
         return redirect(url_for('manage_milestones'))
