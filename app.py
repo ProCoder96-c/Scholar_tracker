@@ -50,6 +50,15 @@ from werkzeug.utils import secure_filename
 #  Configured before Flask app creation so every component can use it.
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# ── Vercel support ────────────────────────────────────────────────────────────
+# Vercel runs the app as a serverless function: the project folder is read-only
+# and only /tmp is writable. Anything in /tmp is temporary and is NOT shared
+# between function instances, so the database and uploaded files there are a
+# demo store only. Use a hosted database before relying on this for real data.
+ON_VERCEL = bool(os.environ.get('VERCEL'))
+DATA_DIR  = os.environ.get('DATA_DIR') or (
+    '/tmp/scholar_tracker' if ON_VERCEL else os.path.dirname(os.path.abspath(__file__)))
+
 class _JsonFormatter(logging.Formatter):
     """Emit one JSON object per line — easy to pipe into any log aggregator."""
     def format(self, record):
@@ -65,7 +74,6 @@ class _JsonFormatter(logging.Formatter):
         return json.dumps(data)
 
 def _configure_logging(log_dir: str) -> logging.Logger:
-    os.makedirs(log_dir, exist_ok=True)
     logger = logging.getLogger('scholar')
     logger.setLevel(logging.DEBUG)
     if logger.handlers:
@@ -73,20 +81,23 @@ def _configure_logging(log_dir: str) -> logging.Logger:
 
     fmt = _JsonFormatter()
 
-    # Rotating file handler — 10 MB per file, keep 5 backups
-    fh = RotatingFileHandler(
-        os.path.join(log_dir, 'scholar.log'),
-        maxBytes=10 * 1024 * 1024, backupCount=5, encoding='utf-8')
-    fh.setLevel(logging.INFO)
-    fh.setFormatter(fmt)
-
     # Console handler (info+ in prod, debug in dev)
     ch = logging.StreamHandler()
     ch.setLevel(logging.DEBUG)
     ch.setFormatter(fmt)
-
-    logger.addHandler(fh)
     logger.addHandler(ch)
+
+    # Rotating file handler — 10 MB per file, keep 5 backups.
+    # Skipped on Vercel: the filesystem is read-only, and Vercel already
+    # collects everything written to the console.
+    if not ON_VERCEL:
+        os.makedirs(log_dir, exist_ok=True)
+        fh = RotatingFileHandler(
+            os.path.join(log_dir, 'scholar.log'),
+            maxBytes=10 * 1024 * 1024, backupCount=5, encoding='utf-8')
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
     return logger
 
 LOG_DIR = os.environ.get('LOG_DIR', os.path.join(os.path.dirname(__file__), 'logs'))
@@ -98,7 +109,15 @@ log = _configure_logging(LOG_DIR)
 
 app = Flask(__name__)
 
-_IS_PRODUCTION = os.environ.get('FLASK_ENV', 'development').lower() == 'production'
+# Vercel terminates HTTPS in front of the app and forwards plain HTTP. Trust its
+# X-Forwarded-* headers so request.is_secure is true and the HTTPS redirect in
+# production does not loop forever.
+if ON_VERCEL:
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+_IS_PRODUCTION = (os.environ.get('FLASK_ENV', 'development').lower() == 'production'
+                  or ON_VERCEL)
 _SECRET_KEY    = os.environ.get('SECRET_KEY')
 
 # A13 — refuse to start in production without a real SECRET_KEY
@@ -116,9 +135,11 @@ if not _SECRET_KEY:
 
 app.config.update(
     SECRET_KEY                  = _SECRET_KEY,
-    DATABASE                    = os.path.join(os.path.dirname(__file__), 'scholar_tracker.db'),
-    UPLOAD_FOLDER               = os.path.join(os.path.dirname(__file__), 'uploads'),
-    MAX_CONTENT_LENGTH          = 100 * 1024 * 1024,   # 100 MB upload ceiling
+    DATABASE                    = os.path.join(DATA_DIR, 'scholar_tracker.db'),
+    UPLOAD_FOLDER               = os.path.join(DATA_DIR, 'uploads'),
+    # 100 MB upload ceiling. Vercel rejects request bodies over 4.5 MB before
+    # they reach the app, so cap lower there to give a clean error message.
+    MAX_CONTENT_LENGTH          = (4 if ON_VERCEL else 100) * 1024 * 1024,
 
     # Session security
     SESSION_COOKIE_HTTPONLY     = True,
@@ -128,6 +149,7 @@ app.config.update(
     SESSION_IDLE_TIMEOUT        = 1800,                 # 30 min idle
 )
 
+os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -304,18 +326,25 @@ def seed_admin():
     db = sqlite3.connect(app.config['DATABASE'])
     db.row_factory = sqlite3.Row
     if not db.execute("SELECT id FROM users WHERE role='Admin'").fetchone():
-        pw = secrets.token_urlsafe(16)
+        # ADMIN_PASSWORD lets every serverless instance create the same admin
+        # login. Without it a random one-time password is generated and printed.
+        env_pw = os.environ.get('ADMIN_PASSWORD')
+        if env_pw and len(env_pw) < MIN_PASSWORD_LEN:
+            raise RuntimeError(f"ADMIN_PASSWORD must be at least {MIN_PASSWORD_LEN} characters")
+        pw = env_pw or secrets.token_urlsafe(16)
         db.execute(
             "INSERT INTO users(name,email,password_hash,role,approved,email_verified,must_change_pw)"
-            " VALUES(?,?,?,?,1,1,1)",
-            ('HOD / Admin','admin@scholar.edu',generate_password_hash(pw),'Admin'))
+            " VALUES(?,?,?,?,1,1,?)",
+            ('HOD / Admin','admin@scholar.edu',generate_password_hash(pw),'Admin',
+             0 if env_pw else 1))
         db.commit()
-        log.warning("ADMIN_SEEDED email=admin@scholar.edu — change password immediately")
-        print("="*60)
-        print(f"  Admin login : admin@scholar.edu")
-        print(f"  Temp password: {pw}")
-        print("  Change on first login.")
-        print("="*60)
+        log.warning("ADMIN_SEEDED email=admin@scholar.edu")
+        if not env_pw:
+            print("="*60)
+            print(f"  Admin login : admin@scholar.edu")
+            print(f"  Temp password: {pw}")
+            print("  Change on first login.")
+            print("="*60)
     db.close()
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1454,6 +1483,12 @@ def students():
 # ═══════════════════════════════════════════════════════════════════════════════
 #  ENTRY POINT
 # ═══════════════════════════════════════════════════════════════════════════════
+
+# On Vercel there is no `python app.py` step, so create the tables and the admin
+# account when the function starts. Both calls are safe to repeat.
+if ON_VERCEL:
+    init_db()
+    seed_admin()
 
 if __name__ == '__main__':
     init_db()

@@ -1,0 +1,9 @@
+# Keep local data and notes out of the deployed function
+scholar_tracker.db
+scholar_tracker.db-*
+uploads/
+logs/
+venv/
+__pycache__/
+*.pyc
+DEPLOY.md
